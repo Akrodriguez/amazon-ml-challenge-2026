@@ -1,0 +1,24 @@
+# Dataset
+dataset/
+
+# Generated output
+output/
+
+# Temporary databases
+*.db
+*.sqlite
+*.sqlite3
+
+# Python
+__pycache__/
+*.pyc
+
+# macOS
+.DS_Store
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Environment / secrets
+.env
+.env.*
