@@ -3,6 +3,7 @@ import csv
 import sqlite3
 import hashlib
 import time
+from difflib import SequenceMatcher
 
 # =========================================================
 # PATHS
@@ -125,7 +126,9 @@ def prepare_workdir():
 # CREATE INDEX DATABASE
 # =========================================================
 
+
 def create_index_db():
+
     con = sqlite3.connect(INDEX_DB)
 
     con.execute("PRAGMA journal_mode=OFF")
@@ -137,7 +140,8 @@ def create_index_db():
         CREATE TABLE source_index (
             key_type INTEGER NOT NULL,
             key_hash INTEGER NOT NULL,
-            s1_num INTEGER NOT NULL
+            s1_num INTEGER NOT NULL,
+            s1_address TEXT
         )
     """)
 
@@ -151,11 +155,8 @@ def create_index_db():
     return con
 
 
-# =========================================================
-# CREATE COMPACT CANDIDATE DATABASE
-# =========================================================
-
 def create_candidate_db():
+
     con = sqlite3.connect(CAND_DB)
 
     con.execute("PRAGMA journal_mode=OFF")
@@ -163,20 +164,16 @@ def create_candidate_db():
     con.execute("PRAGMA temp_store=FILE")
     con.execute("PRAGMA cache_size=-50000")
 
-    # Integer-only candidate storage.
-    #
-    # target_code:
-    #   positive = S2
-    #   negative = S3
-    #
-    # Example:
-    #   S2-192345572 -> 192345572
-    #   S3-192345572 -> -192345572
-    #
-    # This keeps the database much smaller than storing strings.
-
     con.execute("""
         CREATE TABLE candidates (
+            s1_num INTEGER NOT NULL,
+            target_code INTEGER NOT NULL,
+            PRIMARY KEY (s1_num, target_code)
+        ) WITHOUT ROWID
+    """)
+
+    con.execute("""
+        CREATE TABLE matches (
             s1_num INTEGER NOT NULL,
             target_code INTEGER NOT NULL,
             PRIMARY KEY (s1_num, target_code)
@@ -188,21 +185,17 @@ def create_candidate_db():
     return con
 
 
-# =========================================================
-# BUILD SOURCE INDEX
-# =========================================================
-
 def build_index(con, source_file):
+
     print()
     print("=" * 70)
-    print("BUILDING INDEX")
+    print("BUILDING SOURCE 1 INDEX")
     print(source_file)
     print("=" * 70)
 
     start = time.time()
 
     cur = con.cursor()
-
     batch = []
 
     rows = 0
@@ -239,7 +232,8 @@ def build_index(con, source_file):
                     (
                         1,
                         hash_key(name),
-                        entity_num
+                        entity_num,
+                        address
                     )
                 )
 
@@ -248,7 +242,8 @@ def build_index(con, source_file):
                     (
                         2,
                         hash_key(address),
-                        entity_num
+                        entity_num,
+                        None
                     )
                 )
 
@@ -259,8 +254,8 @@ def build_index(con, source_file):
                 cur.executemany(
                     """
                     INSERT INTO source_index
-                    (key_type, key_hash, s1_num)
-                    VALUES (?, ?, ?)
+                    (key_type, key_hash, s1_num, s1_address)
+                    VALUES (?, ?, ?, ?)
                     """,
                     batch
                 )
@@ -270,24 +265,23 @@ def build_index(con, source_file):
                 keys += len(batch)
                 batch.clear()
 
-                if rows % 500_000 == 0:
-                    elapsed = (
-                        time.time() - start
-                    ) / 60
+            if rows % 500_000 == 0:
 
-                    print(
-                        f"Rows: {rows:,} | "
-                        f"Keys: {keys:,} | "
-                        f"Time: {elapsed:.1f} min"
-                    )
+                elapsed = (time.time() - start) / 60
+
+                print(
+                    f"Rows: {rows:,} | "
+                    f"Keys: {keys:,} | "
+                    f"Time: {elapsed:.1f} min"
+                )
 
         if batch:
 
             cur.executemany(
                 """
                 INSERT INTO source_index
-                (key_type, key_hash, s1_num)
-                VALUES (?, ?, ?)
+                (key_type, key_hash, s1_num, s1_address)
+                VALUES (?, ?, ?, ?)
                 """,
                 batch
             )
@@ -295,20 +289,17 @@ def build_index(con, source_file):
             con.commit()
 
             keys += len(batch)
+            batch.clear()
 
     elapsed = (time.time() - start) / 60
 
     print(
         f"\nIndex complete: "
-        f"{rows:,} rows, "
+        f"{rows:,} Source 1 rows, "
         f"{keys:,} keys, "
         f"{elapsed:.1f} min"
     )
 
-
-# =========================================================
-# PROCESS SOURCE
-# =========================================================
 
 def process_source(
     index_con,
@@ -327,13 +318,14 @@ def process_source(
 
     index_cur = index_con.cursor()
     candidate_cur = candidate_con.cursor()
+    match_cur = candidate_con.cursor()
 
-    batch = []
+    candidate_batch = []
+    match_batch = []
 
     processed = 0
-    inserted = 0
-
-    for_update = []
+    candidate_attempts = 0
+    match_attempts = 0
 
     with open(
         source_file,
@@ -353,10 +345,11 @@ def process_source(
                 row["entity_id"]
             )
 
-            if source_type == 2:
-                target_code = target_num
-            else:
-                target_code = -target_num
+            target_code = (
+                target_num
+                if source_type == 2
+                else -target_num
+            )
 
             name = normalize(
                 row.get("business_name", "")
@@ -367,39 +360,54 @@ def process_source(
             )
 
             # -------------------------------------------------
-            # NAME BLOCK
+            # EXACT NAME BLOCK
             # -------------------------------------------------
 
             if name:
 
-                h = hash_key(name)
-
                 index_cur.execute(
                     """
-                    SELECT s1_num
+                    SELECT s1_num, s1_address
                     FROM source_index
                     WHERE key_type = 1
                       AND key_hash = ?
                     """,
-                    (h,)
+                    (hash_key(name),)
                 )
 
                 for result in index_cur:
 
-                    batch.append(
-                        (
-                            result[0],
-                            target_code
-                        )
+                    s1_num = result[0]
+                    s1_address = result[1] or ""
+
+                    candidate_batch.append(
+                        (s1_num, target_code)
                     )
 
+                    candidate_attempts += 1
+
+                    # Exact name + fuzzy address.
+                    if address and s1_address:
+
+                        similarity = SequenceMatcher(
+                            None,
+                            address,
+                            s1_address
+                        ).ratio()
+
+                        if similarity >= 0.55:
+
+                            match_batch.append(
+                                (s1_num, target_code)
+                            )
+
+                            match_attempts += 1
+
             # -------------------------------------------------
-            # ADDRESS BLOCK
+            # EXACT ADDRESS BLOCK
             # -------------------------------------------------
 
             if address:
-
-                h = hash_key(address)
 
                 index_cur.execute(
                     """
@@ -408,23 +416,30 @@ def process_source(
                     WHERE key_type = 2
                       AND key_hash = ?
                     """,
-                    (h,)
+                    (hash_key(address),)
                 )
 
                 for result in index_cur:
 
-                    batch.append(
-                        (
-                            result[0],
-                            target_code
-                        )
+                    s1_num = result[0]
+
+                    candidate_batch.append(
+                        (s1_num, target_code)
                     )
 
+                    # Exact normalized address = match.
+                    match_batch.append(
+                        (s1_num, target_code)
+                    )
+
+                    candidate_attempts += 1
+                    match_attempts += 1
+
             # -------------------------------------------------
-            # WRITE BATCH
+            # FLUSH
             # -------------------------------------------------
 
-            if len(batch) >= BATCH_SIZE:
+            if len(candidate_batch) >= BATCH_SIZE:
 
                 candidate_cur.executemany(
                     """
@@ -432,32 +447,37 @@ def process_source(
                     (s1_num, target_code)
                     VALUES (?, ?)
                     """,
-                    batch
+                    candidate_batch
+                )
+
+                match_cur.executemany(
+                    """
+                    INSERT OR IGNORE INTO matches
+                    (s1_num, target_code)
+                    VALUES (?, ?)
+                    """,
+                    match_batch
                 )
 
                 candidate_con.commit()
 
-                inserted += len(batch)
-
-                batch.clear()
+                candidate_batch.clear()
+                match_batch.clear()
 
             processed += 1
 
             if processed % 500_000 == 0:
 
-                elapsed = (
-                    time.time() - start
-                ) / 60
+                elapsed = (time.time() - start) / 60
 
                 print(
                     f"Processed: {processed:,} | "
-                    f"Pending: {len(batch):,} | "
+                    f"Candidate attempts: {candidate_attempts:,} | "
+                    f"Match attempts: {match_attempts:,} | "
                     f"Time: {elapsed:.1f} min"
                 )
 
-        # Final batch
-
-        if batch:
+        if candidate_batch:
 
             candidate_cur.executemany(
                 """
@@ -465,31 +485,40 @@ def process_source(
                 (s1_num, target_code)
                 VALUES (?, ?)
                 """,
-                batch
+                candidate_batch
+            )
+
+            match_cur.executemany(
+                """
+                INSERT OR IGNORE INTO matches
+                (s1_num, target_code)
+                VALUES (?, ?)
+                """,
+                match_batch
             )
 
             candidate_con.commit()
 
-            inserted += len(batch)
-
-            batch.clear()
+            candidate_batch.clear()
+            match_batch.clear()
 
     elapsed = (time.time() - start) / 60
 
     print(
-        f"\nFinished {processed:,} records "
-        f"in {elapsed:.1f} min"
+        f"\nFinished {processed:,} records"
     )
 
     print(
-        f"Candidate insert attempts: "
-        f"{inserted:,}"
+        f"Candidate attempts: {candidate_attempts:,}"
     )
 
+    print(
+        f"Match attempts: {match_attempts:,}"
+    )
 
-# =========================================================
-# WRITE OUTPUTS
-# =========================================================
+    print(
+        f"Time: {elapsed:.1f} min"
+    )
 
 def write_outputs(candidate_con):
 
@@ -642,18 +671,13 @@ def write_outputs(candidate_con):
 # ADD MISSING S1 ROWS
 # =========================================================
 
+
 def ensure_all_source1(candidate_con):
 
     print()
     print("=" * 70)
     print("ENSURING ALL SOURCE 1 ENTITIES ARE PRESENT")
     print("=" * 70)
-
-    # Existing output files only contain S1 entities that
-    # received candidates.
-    #
-    # We rebuild both outputs by streaming Source 1 and
-    # querying candidates one S1 at a time.
 
     temp_candidate = CAND_FILE + ".tmp"
     temp_match = MATCH_FILE + ".tmp"
@@ -708,6 +732,7 @@ def ensure_all_source1(candidate_con):
 
             count = 0
             with_candidates = 0
+            with_matches = 0
 
             for row in reader:
 
@@ -716,41 +741,53 @@ def ensure_all_source1(candidate_con):
 
                 cur.execute(
                     """
-                    SELECT target_code
-                    FROM candidates
-                    WHERE s1_num = ?
+                    SELECT
+                        c.target_code,
+                        CASE
+                            WHEN m.target_code IS NOT NULL THEN 1
+                            ELSE 0
+                        END
+                    FROM candidates c
+                    LEFT JOIN matches m
+                      ON c.s1_num = m.s1_num
+                     AND c.target_code = m.target_code
+                    WHERE c.s1_num = ?
                     """,
                     (num,)
                 )
 
-                ids = []
+                candidate_ids = []
+                match_ids = []
 
                 for result in cur:
 
                     code = result[0]
+                    is_match = result[1]
 
                     if code > 0:
-                        ids.append(
-                            target_id(code, 2)
-                        )
+                        entity = target_id(code, 2)
                     else:
-                        ids.append(
-                            target_id(-code, 3)
-                        )
+                        entity = target_id(-code, 3)
 
-                if ids:
+                    candidate_ids.append(entity)
+
+                    if is_match:
+                        match_ids.append(entity)
+
+                if candidate_ids:
                     with_candidates += 1
 
-                value = ",".join(ids)
+                if match_ids:
+                    with_matches += 1
 
                 candidate_writer.writerow([
                     entity_id,
-                    value
+                    ",".join(candidate_ids)
                 ])
 
                 match_writer.writerow([
                     entity_id,
-                    value
+                    ",".join(match_ids)
                 ])
 
                 count += 1
@@ -758,10 +795,9 @@ def ensure_all_source1(candidate_con):
                 if count % 500_000 == 0:
 
                     print(
-                        f"Source 1 processed: "
-                        f"{count:,} | "
-                        f"with candidates: "
-                        f"{with_candidates:,}"
+                        f"Source 1 processed: {count:,} | "
+                        f"with candidates: {with_candidates:,} | "
+                        f"with matches: {with_matches:,}"
                     )
 
     os.replace(
@@ -779,20 +815,18 @@ def ensure_all_source1(candidate_con):
     )
 
     print(
-        f"Source 1 with candidates: "
-        f"{with_candidates:,}"
+        f"Source 1 with candidates: {with_candidates:,}"
     )
 
-
-# =========================================================
-# MAIN
-# =========================================================
+    print(
+        f"Source 1 with matches: {with_matches:,}"
+    )
 
 def main():
 
     print("=" * 70)
     print("AMAZON ML CHALLENGE 2026")
-    print("COMPACT DISK-BACKED FULL BASELINE")
+    print("DISK-BACKED SOURCE 1 MATCHING - ADDRESS FUZZY RULE")
     print("=" * 70)
 
     total_start = time.time()
@@ -808,7 +842,7 @@ def main():
     try:
 
         # =================================================
-        # SOURCE 2
+        # BUILD SOURCE 1 INDEX ONCE
         # =================================================
 
         index_con = create_index_db()
@@ -817,8 +851,12 @@ def main():
 
             build_index(
                 index_con,
-                S2_FILE
+                S1_FILE
             )
+
+            # =================================================
+            # SOURCE 2 -> SOURCE 1
+            # =================================================
 
             process_source(
                 index_con,
@@ -827,25 +865,9 @@ def main():
                 2
             )
 
-        finally:
-
-            index_con.close()
-
-            if os.path.exists(INDEX_DB):
-                os.remove(INDEX_DB)
-
-        # =================================================
-        # SOURCE 3
-        # =================================================
-
-        index_con = create_index_db()
-
-        try:
-
-            build_index(
-                index_con,
-                S3_FILE
-            )
+            # =================================================
+            # SOURCE 3 -> SOURCE 1
+            # =================================================
 
             process_source(
                 index_con,
