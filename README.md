@@ -261,3 +261,25 @@ Participants are **STRICTLY NOT ALLOWED** to use external databases, APIs, or se
 - Consider the precision-recall trade-off carefully — F_0.5 rewards precision more than recall
 - Do not neglect singletons — correctly predicting "no match" is worth a full 1.0 on that entity
 - Validate your own output format against the rules above before submitting
+
+---
+
+## First step: measure blocking recall
+
+Before training or running `full_inference.py`, run the disk-backed audit added
+to this repository. The existing inference baseline is intentionally not a
+final solution: exact name/address blocking plus an address-only acceptance
+rule is too brittle for the noisy-link task and unsafe for macro F_0.5.
+
+From the directory that contains `dataset/train/` on SageMaker:
+
+```bash
+python3 audit_blocking.py --base . --work-dir /home/ec2-user/amazon_ml_work
+```
+
+The script streams the large TSVs into a temporary SQLite database and reports
+labelled-link recall for several normalisation/blocking keys and their union.
+It uses the training labels only, does not use external data, and avoids a
+multi-million-row pandas `iloc` loop. Keep its complete terminal output; the
+measured union recall and per-entity coverage determine the candidate generator
+we build next.
